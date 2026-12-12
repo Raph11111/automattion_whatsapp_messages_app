@@ -8,26 +8,51 @@ const { v4: uuidv4 } = require('uuid');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 
 // ============================================================
 // App Setup
 // ============================================================
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
+// Persistent data (db, WhatsApp session, uploads) lives here; mount it as a volume in Docker
+const DATA_DIR = process.env.DATA_DIR || __dirname;
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+// Optional HTTP Basic auth; mandatory when exposed on the internet
+const APP_PASSWORD = process.env.APP_PASSWORD;
+if (APP_PASSWORD) {
+  const APP_USER = process.env.APP_USER || 'admin';
+  const sha = (s) => crypto.createHash('sha256').update(s).digest();
+  app.use((req, res, next) => {
+    const [scheme, encoded] = (req.headers.authorization || '').split(' ');
+    if (scheme === 'Basic' && encoded) {
+      const decoded = Buffer.from(encoded, 'base64').toString();
+      const i = decoded.indexOf(':');
+      const user = decoded.slice(0, i);
+      const pass = decoded.slice(i + 1);
+      const okUser = crypto.timingSafeEqual(sha(user), sha(APP_USER));
+      const okPass = crypto.timingSafeEqual(sha(pass), sha(APP_PASSWORD));
+      if (okUser && okPass) return next();
+    }
+    res.set('WWW-Authenticate', 'Basic realm="WA Scheduler"').status(401).send('Authentication required');
+  });
+} else if (process.env.NODE_ENV === 'production') {
+  console.error('APP_PASSWORD must be set in production');
+  process.exit(1);
+}
 
 app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use('/uploads', express.static(path.join(DATA_DIR, 'uploads')));
 
 // Ensure uploads directory exists
-if (!fs.existsSync(path.join(__dirname, 'uploads'))) {
-  fs.mkdirSync(path.join(__dirname, 'uploads'), { recursive: true });
-}
+fs.mkdirSync(path.join(DATA_DIR, 'uploads'), { recursive: true });
 
 // Multer config for media uploads
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, path.join(__dirname, 'uploads')),
+  destination: (req, file, cb) => cb(null, path.join(DATA_DIR, 'uploads')),
   filename: (req, file, cb) => {
     const ext = path.extname(file.originalname);
     cb(null, `${uuidv4()}${ext}`);
@@ -38,7 +63,7 @@ const upload = multer({ storage, limits: { fileSize: 64 * 1024 * 1024 } });
 // ============================================================
 // Database Setup
 // ============================================================
-const db = new Database(path.join(__dirname, 'whatsapp_scheduler.db'));
+const db = new Database(path.join(DATA_DIR, 'whatsapp_scheduler.db'));
 db.pragma('journal_mode = WAL');
 
 db.exec(`
@@ -125,10 +150,10 @@ function initWhatsApp() {
   }
 
   whatsappClient = new Client({
-    authStrategy: new LocalAuth({ dataPath: path.join(__dirname, '.wwebjs_auth') }),
+    authStrategy: new LocalAuth({ dataPath: path.join(DATA_DIR, '.wwebjs_auth') }),
     puppeteer: {
       headless: true,
-      executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
       args: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
@@ -352,7 +377,7 @@ async function sendMessage(scheduledMsg) {
         }
         case 'media': {
           const media = MessageMedia.fromFilePath(
-            path.join(__dirname, scheduledMsg.media_path)
+            path.join(DATA_DIR, scheduledMsg.media_path)
           );
           await whatsappClient.sendMessage(chatId, media, {
             caption: scheduledMsg.text_content || ''
@@ -361,7 +386,7 @@ async function sendMessage(scheduledMsg) {
         }
         case 'text_media': {
           const mediaFile = MessageMedia.fromFilePath(
-            path.join(__dirname, scheduledMsg.media_path)
+            path.join(DATA_DIR, scheduledMsg.media_path)
           );
           await whatsappClient.sendMessage(chatId, mediaFile, {
             caption: scheduledMsg.text_content || ''
@@ -401,6 +426,7 @@ async function sendMessage(scheduledMsg) {
 // Scheduler
 // ============================================================
 const activeCronJobs = new Map();
+const inFlight = new Set();
 
 function initScheduler() {
   // Check for pending one-time messages every 30 seconds
@@ -414,6 +440,8 @@ function initScheduler() {
     `).all(now.toISOString());
 
     for (const msg of pending) {
+      if (inFlight.has(msg.id)) continue; // sending many recipients can outlast the 30s tick
+      inFlight.add(msg.id);
       console.log(`⏰ Sending scheduled message: ${msg.id}`);
       sendMessage(msg).then(results => {
         db.prepare(`UPDATE scheduled_messages SET status = 'sent', last_sent_at = ?, send_count = send_count + 1 WHERE id = ?`)
@@ -423,7 +451,7 @@ function initScheduler() {
         db.prepare(`UPDATE scheduled_messages SET status = 'error' WHERE id = ?`)
           .run(msg.id);
         console.error(`❌ Error sending message ${msg.id}:`, err);
-      });
+      }).finally(() => inFlight.delete(msg.id));
     }
   }, 30000);
 
@@ -704,7 +732,7 @@ app.delete('/api/messages/:id', (req, res) => {
 
   // Delete media file if exists
   if (msg.media_path) {
-    const filePath = path.join(__dirname, msg.media_path);
+    const filePath = path.join(DATA_DIR, msg.media_path);
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
   }
 

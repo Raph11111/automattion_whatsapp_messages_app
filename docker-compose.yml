@@ -1,0 +1,16 @@
+services:
+  wa-scheduler:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      TZ: Europe/Paris
+      APP_USER: admin
+      APP_PASSWORD: ${APP_PASSWORD:?définir APP_PASSWORD dans .env}
+    volumes:
+      - wa-data:/data
+    shm_size: "1gb"
+
+volumes:
+  wa-data:

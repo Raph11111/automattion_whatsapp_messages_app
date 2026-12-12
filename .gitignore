@@ -19,3 +19,5 @@ uploads/*
 # Environment and logs
 .env
 *.log
+
+logs/

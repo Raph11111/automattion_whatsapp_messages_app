@@ -1,0 +1,10 @@
+node_modules
+logs
+uploads
+.wwebjs_auth
+.wwebjs_cache
+*.db
+*.db-shm
+*.db-wal
+.git
+.env
